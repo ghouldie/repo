@@ -2,24 +2,17 @@
 
 Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 4, before applying the update, then finish the remaining landing procedure in step 5. The default landing behavior and explicit confirmation for pushing the `tooling/…` branch stay inline in the command.
 
-1. **Isolate the installer's footprint.** Snapshot `$LAND`'s working tree
-   *before* running the installer so a pre-existing dirty tree is never folded
-   into the update commit (a direct update's rule; Loom's staged form needs no
-   snapshot — see below). **Use a literal, spelled-out scratch path — never a
-   `$(mktemp)`-assigned shell variable — as the `>` redirect target.** In a
-   Loom-managed repo the destructive-write guard denies a write whose target
-   is an unexpanded shell variable outright, because it cannot statically
-   resolve where the write lands (fail-closed, #4921/#4178); a literal path
-   sidesteps that ambiguity entirely, so do not "clean this back up" into
-   `$pre`/`$post`/`$changed` variables for readability. Prefer the session's
-   own scratchpad directory when the agent has one; otherwise spell out a
-   `/tmp/...` path directly:
+1. **Isolate the installer's footprint.** Use the invocation-private
+   directory allocated in step 4 of `/repo:update-tools`. The three manifest
+   paths are `$LANDING_PRE`, `$LANDING_POST`, and `$LANDING_CHANGED`; never
+   substitute shared fixed names under `/tmp`. Each concurrent invocation
+   owns a different directory, and must use only its own manifest paths:
 
    In step 4, after confirmation and before applying each tool's update, run:
 
    ```bash
    if [ "$APPLY" = "$LAND" ]; then
-     git -C "$LAND" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
+     git -C "$LAND" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "$LANDING_PRE"
    fi
    ```
 
@@ -60,19 +53,19 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      elif [ "$index_state" -ne 0 ]; then
        echo "ERROR: the index of the staging worktree $APPLY could not be compared with HEAD (git diff --cached exited $index_state). Nothing was staged or committed, and $APPLY is kept — inspect it (git -C $APPLY status --untracked-files=all)." >&2; exit 1
      fi
-     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-changed.txt
+     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "$LANDING_CHANGED"
    else
-     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-post.txt
+     git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "$LANDING_POST"
      # Paths the installer actually changed = post minus pre:
-     comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt
+     comm -13 "$LANDING_PRE" "$LANDING_POST" > "$LANDING_CHANGED"
    fi
    # Stage ONLY those paths — never `git add -A`:
-   git -C "$APPLY" add -- $(cat /tmp/update-tools-changed.txt) \
+   git -C "$APPLY" add -- $(cat "$LANDING_CHANGED") \
      || { echo "ERROR: could not stage the updater's footprint in $APPLY — nothing was committed; inspect it." >&2; exit 1; }
    ```
 
    Stage **only** those paths — the block's last line — never
-   `git add -A`. If `/tmp/update-tools-changed.txt` is empty the installer was
+   `git add -A`. If `$LANDING_CHANGED` is empty the installer was
    a no-op: report "already current" and skip the commit for that tool — the
    tooling block below does both itself, and on Loom's staged path also drops
    the now-idle staging worktree with a plain `worktree remove`, which
@@ -102,10 +95,10 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    touched:
 
    ```bash
-   git -C "$APPLY" diff --stat --cached -- $(cat /tmp/update-tools-changed.txt)
+   git -C "$APPLY" diff --stat --cached -- $(cat "$LANDING_CHANGED")
    # Net line delta per changed file (added - removed), most-negative first —
    # a resync that dropped a local patch shows up as a large negative number:
-   git -C "$APPLY" diff --numstat --cached -- $(cat /tmp/update-tools-changed.txt) \
+   git -C "$APPLY" diff --numstat --cached -- $(cat "$LANDING_CHANGED") \
      | awk '{printf "%+d\t%s\n", $(1) - $(2), $(3)}' | sort -n
    ```
 
@@ -230,7 +223,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      # `-c status.showUntrackedFiles=normal` keeps that refusal honest: the
      # remove's own clean check honours the operator's `no` setting, and would
      # delete an untracked file it no longer lists (repo#1616).
-     if [ ! -s /tmp/update-tools-changed.txt ]; then
+     if [ ! -s "$LANDING_CHANGED" ]; then
        if [ "$APPLY" != "$LAND" ]; then
          git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
            || { echo "ERROR: nothing to commit, but the staging worktree at $APPLY is not clean and was kept — inspect it (git -C $APPLY status --untracked-files=all) before removing it." >&2; exit 1; }
