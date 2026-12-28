@@ -251,10 +251,36 @@ in this order:
    separately with the user; do not escalate to it just because a resync pass
    exited non-zero — see the re-run caveat first.
 4. **Take the pre-update footprint snapshot before applying.** For the
-   default commit flow, read item 1 of
+   default commit flow, allocate one private scratch directory for this
+   invocation and keep its path in `$LANDING_DIR`. When `--no-commit` or
+   `--stage-only` is passed, skip the scratch allocation and snapshot entirely:
+   that mode leaves the working-tree changes for manual review and does not
+   enter the landing guide.
+
+   ```bash
+   if [ "${NO_COMMIT:-0}" != "1" ]; then
+     LANDING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/repo-update-tools.XXXXXXXX")" \
+       || { echo "ERROR: could not allocate a private update-tools scratch directory." >&2; exit 1; }
+     LANDING_PRE="$LANDING_DIR/pre.txt"
+     LANDING_POST="$LANDING_DIR/post.txt"
+     LANDING_CHANGED="$LANDING_DIR/changed.txt"
+   fi
+   ```
+
+   Stop if allocation fails; never fall back to shared `/tmp` filenames. Use
+   the same directory for the pre/post/changed manifests throughout this tool's
+   update and landing. The landing guide uses literal relative redirect targets
+   inside that directory to preserve the destructive-write guard; it removes
+   only this invocation's directory after a successful landing and preserves
+   it on failure.
+
+   **Only in the default commit flow** (when `NO_COMMIT` is not `1`),
+   read item 1 of
    `.claude/skills/repo/references/update-tools-landing.md` (or
    `.agents/skills/repo/references/update-tools-landing.md`) now and run its
-   pre-update snapshot command in `$LAND`.
+   pre-update snapshot command in `$LAND`, passing these paths unchanged.
+   In stage-only mode, continue to the apply and manual-review steps without
+   taking or retaining a landing snapshot.
 5. **Apply the confirmed update.** Only now run the tool's own updater or
    installer in `$LAND`. Never hand-copy files. If the operator chose
    **apply and re-patch**, re-apply the local modification immediately.

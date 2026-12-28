@@ -114,6 +114,7 @@ set -uo pipefail
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 UPDATE_MD="$REPO_ROOT/commands/repo/update-tools.md"
+UPDATE_LANDING="$REPO_ROOT/skills/repo/references/update-tools-landing.md"
 # The real helpers, as a consumer repo installs them.
 REAL_LOOM_SCRIPTS="$REPO_ROOT/.loom/scripts"
 
@@ -183,8 +184,9 @@ LIFT_STAGE="$(lift_block 'RESYNC+=("--output"')"
 LIFT_PREVIEW="$(lift_block '"${RESYNC[@]}" --dry-run    # preview drift')"
 LIFT_LOCALMOD="$(lift_block '/tmp/update-tools-dryrun.txt 2>&1; rc=$?')"
 LIFT_APPLY="$(lift_block '# apply after the confirmation and snapshot gates')"
-LIFT_PRE="$(lift_block '> /tmp/update-tools-pre.txt')"
-LIFT_POST="$(lift_block '> /tmp/update-tools-post.txt')"
+LIFT_SCRATCH="$(lift_block 'LANDING_DIR="$(mktemp -d')"
+LIFT_PRE="$(lift_block '> pre.txt')"
+LIFT_POST="$(lift_block '> post.txt')"
 LIFT_DEFAULT="$(lift_block '"$LAND_SHAPE" = "default"')"
 LIFT_FEATURE="$(lift_block '"$LAND_SHAPE" = "feature"')"
 LIFT_TOOLING="$(lift_block "Landed on '\$BRANCH' in \$LAND")"
@@ -195,8 +197,8 @@ identify() {
 }
 
 # subst <text> -> <text> with the recipe's placeholders resolved for the
-# current fixture. The recipe's literal /tmp/update-tools-* scratch files are
-# redirected under the case directory so two concurrent runs cannot share them.
+# current fixture. The recipe's invocation-private manifest directory is
+# redirected under each isolated test case.
 subst() {
     local s="$1"
     s="${s//<this-repo>/$REPO}"
@@ -204,7 +206,10 @@ subst() {
     s="${s//<tool-root>/$TOOL_ROOT}"
     s="${s//<tool>/$TOOL}"
     s="${s//<new>/$NEW}"
-    s="${s//\/tmp\/update-tools-/$CASE_DIR/update-tools-}"
+    s="${s//\$LANDING_DIR/$CASE_DIR/landing}"
+    s="${s//\$LANDING_PRE/$CASE_DIR/landing\/pre.txt}"
+    s="${s//\$LANDING_POST/$CASE_DIR/landing\/post.txt}"
+    s="${s//\$LANDING_CHANGED/$CASE_DIR/landing\/changed.txt}"
     printf '%s\n' "$s"
 }
 
@@ -222,6 +227,7 @@ compose_landing() {
         subst "$LIFT_PREVIEW"
         subst "$LIFT_LOCALMOD"
         # The fixture represents an operator who confirmed the preview.
+        mkdir -p "$CASE_DIR/landing"
         subst "$LIFT_PRE"
         subst "$LIFT_APPLY"
         subst "$LIFT_POST"
@@ -722,22 +728,95 @@ assert_matches "the separate apply block was lifted" "$LIFT_APPLY" '"\$\{RESYNC\
 assert_contains "the apply block checks the staged resync's exit status (repo#1614)" "$LIFT_APPLY" 'rc=0; "${RESYNC[@]}" || rc=$?'
 assert_contains "…letting only a complete apply (0, or 75's non-essential check) through" "$LIFT_APPLY" '0|75) ;;'
 assert_matches "…and stopping on anything else, before step 5 stages a partial update" "$LIFT_APPLY" 'ERROR: the staged resync exited \$rc'
-assert_matches "the pre-update snapshot block was lifted" "$LIFT_PRE" 'git -C "\$LAND" status --porcelain.*update-tools-pre.txt'
+assert_contains "step 4 allocates a unique private scratch directory per invocation" "$UPDATE_MD" 'mktemp -d "${TMPDIR:-/tmp}/repo-update-tools.XXXXXXXX"'
+assert_contains "step 4 derives the pre manifest from the private directory" "$UPDATE_MD" 'LANDING_PRE="$LANDING_DIR/pre.txt"'
+assert_contains "step 4 derives the post manifest from the private directory" "$UPDATE_MD" 'LANDING_POST="$LANDING_DIR/post.txt"'
+assert_contains "step 4 derives the changed manifest from the private directory" "$UPDATE_MD" 'LANDING_CHANGED="$LANDING_DIR/changed.txt"'
+assert_contains "the scratch allocation is bypassed for --no-commit" "$LIFT_SCRATCH" 'if [ "${NO_COMMIT:-0}" != "1" ]; then'
+if NO_COMMIT=1 bash -c "$LIFT_SCRATCH; [ -z \"${LANDING_DIR:-}\" ]"; then
+    ok "stage-only: no private manifest directory is allocated"
+else
+    no "stage-only: no private manifest directory is allocated" "scratch allocation ran"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- concurrency regression (repo#76): overlapping update-tools invocations keep independent manifests --"
+# ---------------------------------------------------------------------------
+# Run the exact scratch-directory allocation block lifted from update-tools.md
+# in two concurrent shells. Interleave their writes so the old shared /tmp
+# manifests would overwrite one another, then prove every invocation still
+# reads its own pre/post/changed files.
+CONCURRENT_DIR="$SCRATCH/concurrent-manifests"
+CONCURRENT_TMP="$CONCURRENT_DIR/shared-tmp"
+mkdir -p "$CONCURRENT_DIR" "$CONCURRENT_TMP"
+run_private_manifest() {
+    local name="$1"
+    local base="$CONCURRENT_DIR/$name"
+    mkdir -p "$base/tmp"
+    {
+        printf 'export TMPDIR=%q\n' "$CONCURRENT_TMP"
+        printf '%s\n' "$LIFT_SCRATCH"
+        printf '( cd "$LANDING_DIR" && printf "pre-%s\\n" > pre.txt )\n' "$name"
+        printf '( cd "$LANDING_DIR" && printf "post-%s\\n" > post.txt )\n' "$name"
+        printf '( cd "$LANDING_DIR" && printf "changed-%s\\n" > changed.txt )\n' "$name"
+        printf 'printf "%%s\\n" "$LANDING_DIR" > %q\n' "$base/landing-dir"
+        printf 'touch %q\n' "$base/ready"
+        printf 'while [ ! -e %q ]; do sleep 0.01; done\n' "$base/resume"
+        printf 'test "$(cat "$LANDING_PRE")" = "pre-%s"\n' "$name"
+        printf 'test "$(cat "$LANDING_POST")" = "post-%s"\n' "$name"
+        printf 'test "$(cat "$LANDING_CHANGED")" = "changed-%s"\n' "$name"
+    } > "$base/run.sh"
+    bash "$base/run.sh"
+}
+run_private_manifest run-a run-b &
+PID_A=$!
+for _ in $(seq 1 500); do [ -e "$CONCURRENT_DIR/run-a/ready" ] && break; sleep 0.01; done
+run_private_manifest run-b run-a &
+PID_B=$!
+for _ in $(seq 1 500); do [ -e "$CONCURRENT_DIR/run-b/ready" ] && break; sleep 0.01; done
+if [ ! -e "$CONCURRENT_DIR/run-a/ready" ] || [ ! -e "$CONCURRENT_DIR/run-b/ready" ]; then
+    no "concurrency: both update invocations reached the interleaving point" "a child did not start"
+else
+    ok "concurrency: both update invocations reached the interleaving point"
+fi
+DIR_A="$(cat "$CONCURRENT_DIR/run-a/landing-dir" 2>/dev/null || true)"
+DIR_B="$(cat "$CONCURRENT_DIR/run-b/landing-dir" 2>/dev/null || true)"
+assert_eq "concurrency: each invocation received a different scratch directory" "distinct" "$([ "$DIR_A" != "$DIR_B" ] && echo distinct || echo same)"
+touch "$CONCURRENT_DIR/run-a/resume" "$CONCURRENT_DIR/run-b/resume"
+wait "$PID_A"; RC_A=$?
+wait "$PID_B"; RC_B=$?
+assert_eq "concurrency: invocation A retained its own three manifests" "0" "$RC_A"
+assert_eq "concurrency: invocation B retained its own three manifests" "0" "$RC_B"
+assert_eq "concurrency: A's directory contains only A's pre-update snapshot" "pre-run-a" "$(cat "$DIR_A/pre.txt" 2>/dev/null || true)"
+assert_eq "concurrency: B's directory contains only B's pre-update snapshot" "pre-run-b" "$(cat "$DIR_B/pre.txt" 2>/dev/null || true)"
+assert_eq "concurrency: A's changed manifest was not overwritten by B" "changed-run-a" "$(cat "$DIR_A/changed.txt" 2>/dev/null || true)"
+assert_eq "concurrency: B's changed manifest was not overwritten by A" "changed-run-b" "$(cat "$DIR_B/changed.txt" 2>/dev/null || true)"
+assert_not_contains "landing guide never reintroduces shared fixed manifest paths" "$UPDATE_LANDING" '/tmp/update-tools-pre.txt'
+assert_not_contains "landing guide never reintroduces shared fixed manifest paths" "$UPDATE_LANDING" '/tmp/update-tools-post.txt'
+assert_not_contains "landing guide never reintroduces shared fixed manifest paths" "$UPDATE_LANDING" '/tmp/update-tools-changed.txt'
+assert_contains "successful landing removes only its own private manifest directory" "$UPDATE_LANDING" 'rm -rf -- "$LANDING_DIR"'
+assert_not_contains "manifest redirects do not use variable-expanded targets" "$UPDATE_LANDING" '> "$LANDING_PRE"'
+assert_not_contains "manifest redirects do not use variable-expanded targets" "$UPDATE_LANDING" '> "$LANDING_POST"'
+assert_not_contains "manifest redirects do not use variable-expanded targets" "$UPDATE_LANDING" '> "$LANDING_CHANGED"'
+assert_contains "the pre-update snapshot runs from the private directory and uses a literal redirect target" "$LIFT_PRE" '( cd "$LANDING_DIR" && git -C "$LAND" status --porcelain --untracked-files=all | sed'
+
 assert_contains "…for a direct update only — Loom's staged form has no pre-list to subtract (repo#1614)" "$LIFT_PRE" 'if [ "$APPLY" = "$LAND" ]; then'
 assert_matches "the post-update snapshot block was lifted — in \$APPLY, the checkout the updater wrote into" "$LIFT_POST" \
-    'git -C "\$APPLY" status --porcelain.*update-tools-post.txt'
+    '( cd "$LANDING_DIR" && git -C "$APPLY" status --porcelain --untracked-files=all | sed'
+
 assert_contains "…and stages there too" "$LIFT_POST" 'git -C "$APPLY" add --'
 assert_contains "a staged update's footprint is the staging checkout's own status — nothing subtracted (repo#1614)" "$LIFT_POST" \
     'if [ "$APPLY" != "$LAND" ]; then'
 assert_contains "…written straight into the changed list, the file every later block reads" "$LIFT_POST" \
-    "git -C \"\$APPLY\" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-changed.txt"
+    '( cd "$LANDING_DIR" && git -C "$APPLY" status --porcelain --untracked-files=all | sed'
 assert_eq "every footprint snapshot lists untracked files explicitly — a bare status obeys status.showUntrackedFiles=no and drops a new file (repo#1616)" "3" \
     "$(grep -c -- 'status --porcelain --untracked-files=all | sed' <<< "$LIFT_PRE$LIFT_POST")"
 assert_eq "…so the post − pre subtraction is the direct branch's alone, and appears once" "1" "$(grep -c 'comm -13 ' <<< "$LIFT_POST")"
 assert_eq "…and the staged branch, before the else, subtracts nothing" "0" \
     "$(sed '/^[[:space:]]*else$/,$d' <<< "$LIFT_POST" | grep -c 'comm -13' || true)"
 assert_eq "…while the direct branch keeps post − pre verbatim" "1" \
-    "$(sed -n '/^[[:space:]]*else$/,$p' <<< "$LIFT_POST" | grep -c 'comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt' || true)"
+    "$(sed -n '/^[[:space:]]*else$/,$p' <<< "$LIFT_POST" | grep -c 'comm -13 pre.txt post.txt > changed.txt' || true)"
 assert_contains "a failed staging stops the run (repo#1614)" "$LIFT_POST" '|| { echo "ERROR: could not stage'
 assert_matches "the default-shape commit block was lifted" "$LIFT_DEFAULT" '"\$LAND_SHAPE" = "default"'
 assert_matches "the feature-shape commit block was lifted" "$LIFT_FEATURE" '"\$LAND_SHAPE" = "feature"'
@@ -753,7 +832,7 @@ assert_eq "…and both removals restore git's own untracked-file check, which st
 assert_eq "…with a plain remove — never --force, which discards uncommitted changes (repo#1614)" "" \
     "$(grep -nE -- 'worktree remove[[:space:]]+(-f|--force)([[:space:]]|$)' <<< "$LIFT_TOOLING" || true)"
 assert_contains "a no-op lands nothing and says so (repo#1614): keyed on the empty changed list" "$LIFT_TOOLING" \
-    'if [ ! -s /tmp/update-tools-changed.txt ]; then'
+    'if [ ! -s "$LANDING_CHANGED" ]; then'
 noop_branch=no
 [[ "$LIFT_TOOLING" =~ echo\ \"already\ current[^\"]*\"$'\n'[[:space:]]*else$'\n' ]] && noop_branch=yes
 assert_eq "…its report closes the no-op branch, immediately followed by the committing one" "yes" "$noop_branch"
@@ -1033,7 +1112,7 @@ assert_contains "case 12: it carries the resync's staged result — the file the
 assert_eq "case 12: …with the source's content" "payload v1
 payload v2 addition" "$(git -C "$REAL_WT" show "$MANAGED_BRANCH:.loom/scripts/payload.sh")"
 assert_eq "case 12: the commit holds exactly the paths the footprint isolation staged in \$APPLY — no more, no less" \
-    "$(LC_ALL=C sort "$CASE_DIR/update-tools-changed.txt" | tr '\n' ' ' | sed 's/ $//')" \
+    "$(LC_ALL=C sort "$CASE_DIR/landing/changed.txt" | tr '\n' ' ' | sed 's/ $//')" \
     "$(git -C "$REAL_WT" show --name-only --format= "$MANAGED_BRANCH" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "case 12: the commit is checked out in the tooling worktree — the staged commit was fast-forwarded onto its branch" \
     "$(git -C "$REAL_WT" rev-parse HEAD)" "$(tip "$MANAGED_BRANCH")"
@@ -1321,7 +1400,7 @@ git -C "$REPO" worktree add -q --detach "$stage" "$original_tip"
 printf 'payload v1\npayload v2 addition\n' > "$stage/.loom/scripts/payload.sh"
 printf 'new in v2\n' > "$stage/.loom/scripts/new.sh"
 git -C "$stage" add .loom/scripts/payload.sh .loom/scripts/new.sh
-printf '.loom/scripts/new.sh\n.loom/scripts/payload.sh\n' > "$CASE_DIR/update-tools-changed.txt"
+printf '.loom/scripts/new.sh\n.loom/scripts/payload.sh\n' > "$CASE_DIR/landing/changed.txt"
 {
     printf 'LAND=%q\nAPPLY=%q\nLAND_SHAPE=tooling\nBRANCH=%q\nCUR=feature/topic\nPROTECTION_SOURCE=fixture\nMSG=%s\n' \
         "$wt" "$stage" "$MANAGED_BRANCH" "'$MSG'"
@@ -1467,7 +1546,7 @@ git -C "$wt" switch -q "$OTHER_BRANCH"
 if [ -e "$stage" ]; then git -C "$REPO" worktree remove --force "$stage"; fi
 mkdir -p "$(dirname "$stage")"
 git -C "$REPO" worktree add -q --detach "$stage" "$original_tip"
-: > "$CASE_DIR/update-tools-changed.txt"
+: > "$CASE_DIR/landing/changed.txt"
 run_off_branch
 assert_eq "off-branch, no-op: the block stops — non-zero status" "non-zero" "$(rc_class)"
 assert_not_contains "off-branch, no-op: no 'already current'" "$RUN_OUT" "already current"
@@ -1499,7 +1578,7 @@ printf 'left in staging\n' > "$kept_stage/left-in-staging.txt"
 {
     printf 'LAND=%q\nAPPLY=%q\nLAND_SHAPE=tooling\nBRANCH=%q\nCUR=feature/topic\nPROTECTION_SOURCE=fixture\nMSG=%s\n' \
         "$wt" "$kept_stage" "$MANAGED_BRANCH" "'$MSG'"
-    printf ': > %q\n' "$CASE_DIR/update-tools-changed.txt"
+    printf ': > %q\n' "$CASE_DIR/landing/changed.txt"
     subst "$LIFT_TOOLING"
 } > "$CASE_DIR/cleanup.sh"
 RUN_OUT="$(cd "$wt" && hermetic_env bash "$CASE_DIR/cleanup.sh" 2>&1)"; RUN_RC=$?
@@ -1720,11 +1799,11 @@ assert_not_contains "no resync row invokes the script directly any more — ever
 assert_eq "no published block pipes the dry-run into sed, hiding its exit status behind sed's 0" "" \
     "$(grep -nE 'resync-installed\.sh" --dry-run \) \\' "$UPDATE_MD" || true)"
 # repo#1614: a staging worktree may hold the only copy of an update, so no
-# recovery step may discard one, and no two invocations may share a path.
+# recovery step may discard one, and no two invocations may share a manifest directory.
 assert_eq "no guide tells the operator to force-remove a staging worktree" "" \
     "$(grep -nE 'worktree remove[[:space:]]+(-f|--force)([[:space:]]|$)' "$UPDATE_MD" || true)"
-assert_eq "the fixed staging path every invocation used to share is gone" "" \
-    "$(grep -nF '/tmp/update-tools-loom-staging' "$UPDATE_MD" || true)"
+assert_eq "the fixed shared pre/post/changed manifests are gone" "" \
+    "$(grep -nE '/tmp/update-tools-(pre|post|changed)\\.txt' "$UPDATE_MD" "$UPDATE_LANDING" || true)"
 assert_contains "the Loom row leaves an occupied --output path to the run that owns it, and starts fresh" "$MD" 'leave it intact, report it, and'
 assert_contains "the Loom row says what the operator does when the apply held files back (exit 3)" "$MD" 'land the partial'
 assert_contains "the landing guide names the overlap the fast-forward refuses" "$MD" 'uncommitted edit — or an'
