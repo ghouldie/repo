@@ -250,11 +250,27 @@ in this order:
    fallback**, used only when resync cannot resolve the drift. Confirm that
    separately with the user; do not escalate to it just because a resync pass
    exited non-zero — see the re-run caveat first.
-4. **Take the pre-update footprint snapshot before applying.** For the
-   default commit flow, read item 1 of
+4. **Take the pre-update footprint snapshot before applying.** Allocate
+   one private scratch directory for this invocation and keep its path in
+   `$LANDING_DIR`. Stop if allocation fails; never fall back to shared
+   `/tmp` filenames. Use the same directory for the pre/post/changed
+   manifests throughout this tool's update and landing:
+
+   ```bash
+   LANDING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/repo-update-tools.XXXXXXXX")" \
+     || { echo "ERROR: could not allocate a private update-tools scratch directory." >&2; exit 1; }
+   LANDING_PRE="$LANDING_DIR/pre.txt"
+   LANDING_POST="$LANDING_DIR/post.txt"
+   LANDING_CHANGED="$LANDING_DIR/changed.txt"
+   ```
+
+   Read item 1 of
    `.claude/skills/repo/references/update-tools-landing.md` (or
    `.agents/skills/repo/references/update-tools-landing.md`) now and run its
-   pre-update snapshot command in `$LAND`.
+   pre-update snapshot command in `$LAND`, passing these paths unchanged.
+   Keep the directory until landing has finished; remove only this invocation's
+   directory after a successful landing. On failure, preserve it and report
+   the path for recovery.
 5. **Apply the confirmed update.** Only now run the tool's own updater or
    installer in `$LAND`. Never hand-copy files. If the operator chose
    **apply and re-patch**, re-apply the local modification immediately.
